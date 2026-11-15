@@ -1,0 +1,269 @@
+name: Build & Release Android (eBPF + AAR)
+
+on:
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: 'Publish AAR & eBPF assets to GitHub Release'
+        type: boolean
+        default: true
+      release_tag:
+        description: 'Release tag (leave empty to auto-increment v1.15.0-lite.*)'
+        type: string
+        default: ''
+      trigger_downstream:
+        description: 'Trigger AsteriskBOX build after release'
+        type: boolean
+        default: true
+  push:
+    tags:
+      - 'v*'
+      - 'android-*'
+
+jobs:
+  build-ebpf:
+    name: Build eBPF (${{ matrix.target.goarch }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - goarch: arm64
+            compiler: aarch64-linux-android35-clang
+          - goarch: arm
+            goarm: "7"
+            compiler: armv7a-linux-androideabi35-clang
+          - goarch: amd64
+            compiler: x86_64-linux-android35-clang
+          - goarch: "386"
+            compiler: i686-linux-android35-clang
+    env:
+      BASE_TAGS: with_quic,with_dhcp,with_utls,with_clash_api,with_ebpf,badlinkname,tfogo_checklinkname0
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Setup Android NDK
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r29
+
+      - name: Build
+        env:
+          CGO_ENABLED: "1"
+          GOOS: android
+          GOARCH: ${{ matrix.target.goarch }}
+          GOARM: ${{ matrix.target.goarm }}
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          CC: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/${{ matrix.target.compiler }}
+        run: |
+          export TAGS="$BASE_TAGS"
+          make build
+
+      - name: Run eBPF control-plane tests
+        if: matrix.target.goarch == 'arm64'
+        run: go test -tags with_ebpf ./protocol/ebpf ./common/dialer ./daemon
+
+      - name: Package eBPF binary
+        run: |
+          output_name="sing-box-android-${{ matrix.target.goarch }}-with-ebpf"
+          cp sing-box "${output_name}"
+          tar -czf "${output_name}.tar.gz" "${output_name}"
+          ls -lh "${output_name}.tar.gz"
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ebpf-${{ matrix.target.goarch }}
+          path: sing-box-android-${{ matrix.target.goarch }}-with-ebpf.tar.gz
+
+      - name: Send arm64 eBPF binary to Telegram
+        if: ${{ matrix.target.goarch == 'arm64' }}
+        shell: bash
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_MESSAGE_THREAD_ID: ${{ secrets.TELEGRAM_MESSAGE_THREAD_ID }}
+          TELEGRAM_MAX_DOCUMENT_BYTES: ${{ vars.TELEGRAM_MAX_DOCUMENT_BYTES }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TELEGRAM_BOT_TOKEN:-}" ] || [ -z "${TELEGRAM_CHAT_ID:-}" ]; then
+            echo "::warning::TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is missing, skipping upload."
+            exit 0
+          fi
+
+          doc_path="sing-box-android-arm64-with-ebpf.tar.gz"
+          max_document_bytes="${TELEGRAM_MAX_DOCUMENT_BYTES:-52428800}"
+          doc_size="$(stat -c '%s' "$doc_path")"
+          if [ "$doc_size" -gt "$max_document_bytes" ]; then
+            echo "::warning::Skipping Telegram upload because file is $doc_size bytes, above $max_document_bytes limit."
+            exit 0
+          fi
+
+          commit_id="$(git rev-parse HEAD)"
+          commit_short_id="$(git rev-parse --short=12 HEAD)"
+          commit_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$commit_id"
+          workflow_run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          commit_message="$(git log -1 --pretty=%B)"
+          commit_message="${commit_message//$'\r'/}"
+          if [ -z "${commit_message//[[:space:]]/}" ]; then
+            commit_message="(empty commit message)"
+          fi
+          if [ "${#commit_message}" -gt 650 ]; then
+            commit_message="${commit_message:0:650}"$'\n...'
+          fi
+          commit_message_html="$(printf '%s' "$commit_message" | python3 -c 'import html, sys; print(html.escape(sys.stdin.read(), quote=False), end="")')"
+
+          caption="$(printf 'sing-box (Android eBPF)\n\n%s\n\n%s\n<a href="%s">Commit</a> | <a href="%s">Workflow run</a>' \
+            "$commit_message_html" \
+            "$commit_short_id" \
+            "$commit_url" \
+            "$workflow_run_url")"
+
+          echo "Uploading ${doc_path} to Telegram"
+          args=(
+            --fail-with-body
+            -sS
+            -X POST
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument"
+            --form-string "chat_id=${TELEGRAM_CHAT_ID}"
+            --form "document=@${doc_path};filename=${doc_path}"
+            --form-string "caption=${caption}"
+            --form-string "parse_mode=HTML"
+          )
+
+          if [ -n "${TELEGRAM_MESSAGE_THREAD_ID:-}" ]; then
+            args+=(--form-string "message_thread_id=${TELEGRAM_MESSAGE_THREAD_ID}")
+          fi
+
+          curl "${args[@]}"
+
+  build-aar:
+    name: Build libbox.aar
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android NDK
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r29
+
+      - name: Install gomobile
+        run: |
+          go install -v github.com/sagernet/gomobile/cmd/gomobile@v0.1.13
+          go install -v github.com/sagernet/gomobile/cmd/gobind@v0.1.13
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Build AAR
+        env:
+          ANDROID_HOME: /usr/local/lib/android/sdk
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          SKIP_JAVA_CHECK: "1"
+        run: |
+          bash scripts/build_aar.sh
+
+      - name: Inspect AAR & SO Sizes
+        run: |
+          echo "=== AAR 文件列表与大小 ==="
+          ls -lh libbox.aar
+          echo "=== libbox.aar 内部 so 详情 (libbox.so 与 libsing-box.so) ==="
+          unzip -l libbox.aar | grep -E "\.so" || true
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: libbox-aar
+          path: libbox.aar
+
+  publish-release:
+    name: Publish GitHub Release & Trigger Downstream
+    needs: [build-ebpf, build-aar]
+    if: ${{ startsWith(github.ref, 'refs/tags/') || inputs.create_release }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Download All Artifacts
+        uses: actions/download-artifact@v5
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Inspect Release Assets
+        run: ls -lh release-assets
+
+      - name: Resolve Release Tag
+        id: tag
+        run: |
+          TAG_NAME="${{ inputs.release_tag }}"
+          if [ -z "$TAG_NAME" ] && [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG_NAME="${GITHUB_REF#refs/tags/}"
+          fi
+          if [ -z "$TAG_NAME" ]; then
+            latest_rev="$(git ls-remote --tags origin "refs/tags/v1.15.0-lite.*" | awk -F'/' '{print $3}' | grep -v '\^{}' | sed 's/^v1\.15\.0-lite\.//' | grep -E '^[0-9]+$' | sort -n | tail -n 1 || true)"
+            if [ -n "$latest_rev" ]; then
+              next_rev=$((latest_rev + 1))
+            else
+              next_rev=1
+            fi
+            TAG_NAME="v1.15.0-lite.${next_rev}"
+          fi
+          echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
+          echo "Resolved Release Tag: $TAG_NAME"
+
+      - name: Create or Update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ steps.tag.outputs.tag_name }}
+        run: |
+          if gh release view "$TAG_NAME" &>/dev/null; then
+            echo "Release $TAG_NAME exists, uploading assets..."
+            gh release upload "$TAG_NAME" release-assets/* --clobber
+          else
+            echo "Creating new release $TAG_NAME..."
+            gh release create "$TAG_NAME" release-assets/* \
+              --title "$TAG_NAME" \
+              --notes "Automated build of trimmed libbox.aar and Android eBPF binaries (reF1nd + native xhttp)."
+          fi
+
+      - name: Trigger Downstream AsteriskBOX Build
+        if: ${{ inputs.trigger_downstream != false }}
+        env:
+          GH_TOKEN: ${{ secrets.DISPATCH_TOKEN || secrets.PAT_ASTERISKBOX || secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ steps.tag.outputs.tag_name }}
+        run: |
+          echo "Dispatching AsteriskBOX build for kernel tag: $TAG_NAME..."
+          if gh workflow run release.yml --repo zuohl/AsteriskBOX --ref main -f sing_box_tag="$TAG_NAME" 2>&1; then
+            echo "Successfully dispatched downstream AsteriskBOX release workflow!"
+          else
+            echo "::notice::Unable to dispatch AsteriskBOX workflow automatically. If you want automatic cross-repository triggering, please add a Personal Access Token with 'workflow' scope as 'DISPATCH_TOKEN' in repository secrets."
+          fi
