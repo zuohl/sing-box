@@ -443,6 +443,9 @@ func parseVMessLink(link string) (option.Outbound, error) {
 				if host, exists := proxy["host"]; exists && host != "" {
 					Transport.GRPCOptions.ServiceName = host
 				}
+			case "xhttp", "splithttp", "split-http":
+				Transport.Type = C.V2RayTransportTypeXHTTP
+				Transport.XHTTPOptions = v2rayTransportXhttp(proxy)
 			default:
 				continue
 			}
@@ -466,6 +469,9 @@ func parseVMessLink(link string) (option.Outbound, error) {
 	}
 	if serverName := proxy["sni"]; serverName != "" {
 		TLSOptions.ServerName = serverName
+	}
+	if options.Transport != nil && options.Transport.Type == C.V2RayTransportTypeXHTTP && len(TLSOptions.ALPN) > 0 && TLSOptions.ALPN[0] == "h3" {
+		TLSOptions.UTLS = nil
 	}
 	if TLSOptions.Enabled {
 		options.TLS = &TLSOptions
@@ -538,6 +544,9 @@ func parseVLESSLink(link string) (option.Outbound, error) {
 				if serviceName, exists := proxy["serviceName"]; exists && serviceName != "" {
 					Transport.GRPCOptions.ServiceName = serviceName
 				}
+			case "xhttp", "splithttp", "split-http":
+				Transport.Type = C.V2RayTransportTypeXHTTP
+				Transport.XHTTPOptions = v2rayTransportXhttp(proxy)
 			default:
 				continue
 			}
@@ -569,6 +578,17 @@ func parseVLESSLink(link string) (option.Outbound, error) {
 			TLSOptions.Reality.PublicKey = value
 		case "sid":
 			TLSOptions.Reality.ShortID = value
+		case "ech":
+			if value != "" {
+				TLSOptions.ECH.Enabled = true
+				if strings.Contains(value, "BEGIN ECH CONFIGS") {
+					TLSOptions.ECH.Config = []string{value}
+				} else if qName, _, hasPlus := strings.Cut(value, "+"); hasPlus && qName != "" {
+					TLSOptions.ECH.QueryServerName = qName
+				} else {
+					TLSOptions.ECH.Config = []string{value}
+				}
+			}
 		case "tfo", "tcp-fast-open", "tcp_fast_open":
 			if value == "1" || value == "true" {
 				options.TCPFastOpen = true
@@ -585,6 +605,9 @@ func parseVLESSLink(link string) (option.Outbound, error) {
 	}
 	if serverName := proxy["sni"]; serverName != "" {
 		TLSOptions.ServerName = serverName
+	}
+	if options.Transport != nil && options.Transport.Type == C.V2RayTransportTypeXHTTP && len(TLSOptions.ALPN) > 0 && TLSOptions.ALPN[0] == "h3" {
+		TLSOptions.UTLS = nil
 	}
 	outbound := option.Outbound{
 		Type: C.TypeVLESS,
@@ -655,6 +678,9 @@ func parseTrojanLink(link string) (option.Outbound, error) {
 				if serviceName, exists := proxy["grpc-service-name"]; exists && serviceName != "" {
 					Transport.GRPCOptions.ServiceName = serviceName
 				}
+			case "xhttp", "splithttp", "split-http":
+				Transport.Type = C.V2RayTransportTypeXHTTP
+				Transport.XHTTPOptions = v2rayTransportXhttp(proxy)
 			default:
 				continue
 			}
