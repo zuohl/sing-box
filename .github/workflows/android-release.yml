@@ -8,7 +8,7 @@ on:
         type: boolean
         default: true
       release_tag:
-        description: 'Release tag (leave empty to auto-increment v1.15.0-lite.*)'
+        description: 'Release tag (leave empty to auto-increment <upstream>-reF1nd-lite.*)'
         type: string
         default: ''
       trigger_downstream:
@@ -229,13 +229,18 @@ jobs:
             TAG_NAME="${GITHUB_REF#refs/tags/}"
           fi
           if [ -z "$TAG_NAME" ]; then
-            latest_rev="$(git ls-remote --tags origin "refs/tags/v1.15.0-lite.*" | awk -F'/' '{print $3}' | grep -v '\^{}' | sed 's/^v1\.15\.0-lite\.//' | grep -E '^[0-9]+$' | sort -n | tail -n 1 || true)"
+            git fetch https://github.com/reF1nd/sing-box.git --tags --force --quiet || true
+            base_tag="$(git tag -l 'v*-reF1nd' --sort=-v:refname | head -n 1 || true)"
+            if [ -z "$base_tag" ]; then
+              base_tag="v1.15.0-reF1nd"
+            fi
+            latest_rev="$(git ls-remote --tags origin "refs/tags/${base_tag}-lite.*" | awk -F'/' '{print $3}' | grep -v '\^{}' | sed "s/^${base_tag}-lite\.//" | grep -E '^[0-9]+$' | sort -n | tail -n 1 || true)"
             if [ -n "$latest_rev" ]; then
               next_rev=$((latest_rev + 1))
             else
               next_rev=1
             fi
-            TAG_NAME="v1.15.0-lite.${next_rev}"
+            TAG_NAME="${base_tag}-lite.${next_rev}"
           fi
           echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
           echo "Resolved Release Tag: $TAG_NAME"
