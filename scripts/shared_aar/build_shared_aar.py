@@ -120,6 +120,9 @@ def prepare_staging_sources(repo_dir, stage_dir):
     # 2. 改造 cmd/sing-box/*.go，使其成为库包 androidcli 并导出 Run()
     cmd_dir = source_dir / 'cmd' / 'sing-box'
     env_pkg = 'github.com/sagernet/sing-box/common/androidcli'
+    # The whole directory becomes one library package; its tests cannot follow.
+    for go_file in cmd_dir.glob('*_test.go'):
+        go_file.unlink()
     for go_file in cmd_dir.glob('*.go'):
         if go_file.name.endswith('_test.go'):
             continue
@@ -142,7 +145,107 @@ def prepare_staging_sources(repo_dir, stage_dir):
             if count == 1:
                 go_file.write_text(text, encoding='utf-8')
 
+    # 4. Android ROOT CLI system DNS observer (ported from AndroidLibBoxLite)
+    systemdns_src = repo_dir / 'native' / 'systemdns'
+    if systemdns_src.is_dir():
+        shutil.copytree(
+            systemdns_src, target_env / 'systemdns',
+            ignore=shutil.ignore_patterns('*_test.go', 'java'),
+        )
+    source_managed = (
+        repo_dir / 'scripts' / 'shared_aar' / 'patches' / 'dns_systemconfig' / 'source_managed.go.txt'
+    )
+    if source_managed.is_file():
+        systemconfig_dir = source_dir / 'dns' / 'transport' / 'local' / 'systemconfig'
+        shutil.copyfile(source_managed, systemconfig_dir / 'source_managed.go')
+        resolv = systemconfig_dir / 'source_resolv.go'
+        text = resolv.read_text(encoding='utf-8')
+        target = 'func (s *Source) Configuration() *Config {\n'
+        replacement = (
+            'func (s *Source) Configuration() *Config {\n'
+            '\tif config := managedConfiguration(); config != nil {\n'
+            '\t\treturn config\n'
+            '\t}\n'
+        )
+        if target not in text:
+            raise RuntimeError('managed system DNS hook not found in source_resolv.go')
+        resolv.write_text(text.replace(target, replacement, 1), encoding='utf-8')
+
+    # 5. Start the system DNS observer only for a running CLI service, after the
+    # run loop's signal handler exists so a helper failure shuts down gracefully.
+    cmd_run = cmd_dir / 'cmd_run.go'
+    if cmd_run.is_file() and (target_env / 'systemdns').is_dir():
+        text = cmd_run.read_text(encoding='utf-8')
+        adapter_import = '\t"github.com/sagernet/sing-box/adapter"\n'
+        if adapter_import not in text:
+            raise RuntimeError('adapter import not found in cmd_run.go')
+        text = text.replace(
+            adapter_import,
+            adapter_import + '\tandroidsystemdns "github.com/sagernet/sing-box/common/androidcli/systemdns"\n',
+            1,
+        )
+        signal_hook = '\tdefer signal.Stop(osSignals)\n\tfor {\n'
+        if signal_hook not in text:
+            raise RuntimeError('signal handler not found in cmd_run.go')
+        text = text.replace(
+            signal_hook,
+            '\tdefer signal.Stop(osSignals)\n\tdefer androidsystemdns.StartService(".")()\n\tfor {\n',
+            1,
+        )
+        cmd_run.write_text(text, encoding='utf-8')
+
     return source_dir
+
+
+def build_system_dns_helper(repo_dir, source_dir, work_dir, env):
+    """
+    用 javac + D8 生成 system-dns-helper.dex，供 go:embed 打进 libbox.so。
+    """
+    sdk = env.get('ANDROID_HOME') or env.get('ANDROID_SDK_ROOT')
+    if not sdk or not os.path.isdir(sdk):
+        raise RuntimeError('ANDROID_HOME/ANDROID_SDK_ROOT is required to build the system DNS helper')
+    sdk = pathlib.Path(sdk).resolve()
+
+    def highest(pattern):
+        candidates = glob.glob(str(sdk / pattern))
+        if not candidates:
+            return None
+        # Sort by numeric version components, not lexicographically.
+        return pathlib.Path(max(candidates, key=lambda p: tuple(int(x) for x in re.findall(r'\d+', p))))
+
+    android_jar = highest('platforms/android-*/android.jar')
+    d8_jar = highest('build-tools/*/lib/d8.jar')
+    for required in (android_jar, d8_jar):
+        if required is None or not required.is_file():
+            raise RuntimeError(f'Android SDK component missing for system DNS helper: {required}')
+
+    suffix = '.exe' if os.name == 'nt' else ''
+    java_home = env.get('JAVA_HOME')
+
+    def java_tool(name):
+        return str(pathlib.Path(java_home) / 'bin' / (name + suffix)) if java_home else name + suffix
+
+    classes = work_dir / 'system-dns-classes'
+    dex = work_dir / 'system-dns-dex'
+    classes.mkdir(parents=True, exist_ok=True)
+    dex.mkdir(parents=True, exist_ok=True)
+    sources = sorted((repo_dir / 'native' / 'systemdns' / 'java').rglob('*.java'))
+    if not sources:
+        raise RuntimeError('system DNS helper Java sources are missing')
+    run_cmd([
+        java_tool('javac'), '--release', '8', '-classpath', str(android_jar),
+        '-d', str(classes), *map(str, sources),
+    ], cwd=repo_dir, env=env)
+    run_cmd([
+        java_tool('java'), '-cp', str(d8_jar), 'com.android.tools.r8.D8', '--release',
+        '--min-api', '26', '--lib', str(android_jar), '--output', str(dex),
+        *map(str, sorted(classes.rglob('*.class'))),
+    ], cwd=repo_dir, env=env)
+    if sorted(path.name for path in dex.iterdir()) != ['classes.dex']:
+        raise RuntimeError('System DNS helper must fit in one dex')
+    target = source_dir / 'common' / 'androidcli' / 'systemdns' / 'helper.dex'
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(dex / 'classes.dex', target)
 
 
 def package_aar(baseline_aar, target_aar, artifacts):
@@ -186,6 +289,7 @@ def build(args):
         stage_dir.mkdir(parents=True, exist_ok=True)
 
         source_dir = prepare_staging_sources(repo_dir, stage_dir)
+        build_system_dns_helper(repo_dir, source_dir, stage_dir, os.environ.copy())
 
         # 环境变量与构建参数
         env = os.environ.copy()
