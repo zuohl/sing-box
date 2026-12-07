@@ -189,7 +189,11 @@ def prepare_staging_sources(repo_dir, stage_dir):
             raise RuntimeError('signal handler not found in cmd_run.go')
         text = text.replace(
             signal_hook,
-            '\tdefer signal.Stop(osSignals)\n\tdefer androidsystemdns.StartService(".")()\n\tfor {\n',
+            '\tdefer signal.Stop(osSignals)\n'
+            '\tif androidsystemdns.RequiresSystemDNS(options) {\n'
+            '\t\tdefer androidsystemdns.StartService(".")()\n'
+            '\t}\n'
+            '\tfor {\n',
             1,
         )
         cmd_run.write_text(text, encoding='utf-8')
