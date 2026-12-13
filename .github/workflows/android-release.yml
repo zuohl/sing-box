@@ -75,8 +75,7 @@ jobs:
       - name: Package eBPF binary
         run: |
           output_name="sing-box-android-${{ matrix.target.goarch }}-with-ebpf"
-          cp sing-box "${output_name}"
-          tar -czf "${output_name}.tar.gz" "${output_name}"
+          tar -czf "${output_name}.tar.gz" sing-box
           ls -lh "${output_name}.tar.gz"
 
       - name: Upload Artifact
