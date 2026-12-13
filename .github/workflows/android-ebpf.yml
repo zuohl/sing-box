@@ -88,8 +88,7 @@ jobs:
           fi
 
           output_name="sing-box-android-arm64-with-ebpf"
-          cp sing-box "${output_name}"
-          tar -czf "${output_name}.tar.gz" "${output_name}"
+          tar -czf "${output_name}.tar.gz" sing-box
 
           max_document_bytes="${TELEGRAM_MAX_DOCUMENT_BYTES:-52428800}"
           doc_path="${output_name}.tar.gz"
