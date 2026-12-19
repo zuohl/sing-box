@@ -44,18 +44,12 @@ if [ -n "${ANDROID_NDK_HOME:-}" ]; then
   echo "ANDROID_NDK_HOME: ${ANDROID_NDK_HOME}"
 fi
 
-# 4. 检查/安装 gomobile 和 gobind
-GOPATH_BIN="$(go env GOPATH)/bin"
-export PATH="${GOPATH_BIN}:${PATH}"
-
-if ! command -v gomobile &>/dev/null || ! command -v gobind &>/dev/null; then
-  echo "正在安装 gomobile / gobind (v0.1.13)..."
-  go install -v github.com/sagernet/gomobile/cmd/gomobile@v0.1.13
-  go install -v github.com/sagernet/gomobile/cmd/gobind@v0.1.13
+# 4. 检查 kotlinc（sing-ffi 生成 Kotlin 绑定需要）
+if ! command -v kotlinc &>/dev/null; then
+  echo "错误: 未找到 kotlinc，请安装 Kotlin 编译器 (>=2.2) 并加入 PATH。" >&2
+  exit 1
 fi
-
-echo "gomobile: $(command -v gomobile)"
-echo "gobind: $(command -v gobind)"
+echo "kotlinc: $(command -v kotlinc)"
 
 # 5. 执行 build_libbox
 cd "${REPO_DIR}"
