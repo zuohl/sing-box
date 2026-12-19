@@ -21,8 +21,46 @@ on:
       - 'android-*'
 
 jobs:
+  resolve-version:
+    name: Resolve release version
+    runs-on: ubuntu-24.04
+    outputs:
+      tag_name: ${{ steps.tag.outputs.tag_name }}
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Resolve Release Tag
+        id: tag
+        run: |
+          TAG_NAME="${{ inputs.release_tag }}"
+          if [ -z "$TAG_NAME" ] && [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG_NAME="${GITHUB_REF#refs/tags/}"
+          fi
+          if [ -z "$TAG_NAME" ]; then
+            git fetch https://github.com/reF1nd/sing-box.git --tags --force --quiet || true
+            base_tag="$(git tag -l 'v*-reF1nd' --sort=-v:refname | head -n 1 || true)"
+            if [ -z "$base_tag" ]; then
+              base_tag="v1.15.0-reF1nd"
+            fi
+            latest_rev="$(git ls-remote --tags origin "refs/tags/${base_tag}-lite.*" | awk -F'/' '{print $3}' | grep -v '\^{}' | sed "s/^${base_tag}-lite\.//" | grep -E '^[0-9]+$' | sort -n | tail -n 1 || true)"
+            if [ -n "$latest_rev" ]; then
+              next_rev=$((latest_rev + 1))
+            else
+              next_rev=1
+            fi
+            TAG_NAME="${base_tag}-lite.${next_rev}"
+          fi
+          echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG_NAME#v}" >> "$GITHUB_OUTPUT"
+          echo "Resolved Release Tag: $TAG_NAME"
+
   build-ebpf:
     name: Build eBPF (${{ matrix.target.goarch }})
+    needs: resolve-version
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -74,7 +112,8 @@ jobs:
 
       - name: Package eBPF binary
         run: |
-          output_name="sing-box-android-${{ matrix.target.goarch }}-with-ebpf"
+          version="${{ needs.resolve-version.outputs.version }}"
+          output_name="sing-box-${version}-android-${{ matrix.target.goarch }}-with-ebpf"
           tar -czf "${output_name}.tar.gz" sing-box
           ls -lh "${output_name}.tar.gz"
 
@@ -82,7 +121,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: ebpf-${{ matrix.target.goarch }}
-          path: sing-box-android-${{ matrix.target.goarch }}-with-ebpf.tar.gz
+          path: sing-box-${{ needs.resolve-version.outputs.version }}-android-${{ matrix.target.goarch }}-with-ebpf.tar.gz
 
       - name: Send arm64 eBPF binary to Telegram
         if: ${{ matrix.target.goarch == 'arm64' }}
@@ -99,7 +138,8 @@ jobs:
             exit 0
           fi
 
-          doc_path="sing-box-android-arm64-with-ebpf.tar.gz"
+          output_name="sing-box-${{ needs.resolve-version.outputs.version }}-android-arm64-with-ebpf"
+          doc_path="${output_name}.tar.gz"
           max_document_bytes="${TELEGRAM_MAX_DOCUMENT_BYTES:-52428800}"
           doc_size="$(stat -c '%s' "$doc_path")"
           if [ "$doc_size" -gt "$max_document_bytes" ]; then
@@ -163,7 +203,7 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: '17'
+          java-version: '21'
 
       - name: Setup Android NDK
         id: setup-ndk
@@ -171,11 +211,14 @@ jobs:
         with:
           ndk-version: r29
 
-      - name: Install gomobile
+      - name: Setup Kotlin
+        working-directory: ${{ runner.temp }}
         run: |
-          go install -v github.com/sagernet/gomobile/cmd/gomobile@v0.1.13
-          go install -v github.com/sagernet/gomobile/cmd/gobind@v0.1.13
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          curl -fsSL --retry 3 https://github.com/JetBrains/kotlin/releases/download/v2.4.10/kotlin-compiler-2.4.10.zip -o kotlin.zip
+          echo '473dd66c7a3ef4b182065b3da670466c1bf2773a9dbb0ed8b33a39fe9d4f876d  kotlin.zip' | sha256sum -c -
+          unzip -q kotlin.zip
+          echo "$PWD/kotlinc/bin" >> "$GITHUB_PATH"
+          echo "KOTLIN_HOME=$PWD/kotlinc" >> "$GITHUB_ENV"
 
       - name: Build AAR
         env:
@@ -200,7 +243,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release & Trigger Downstream
-    needs: [build-ebpf, build-aar]
+    needs: [resolve-version, build-ebpf, build-aar]
     if: ${{ startsWith(github.ref, 'refs/tags/') || inputs.create_release }}
     runs-on: ubuntu-24.04
     permissions:
@@ -223,26 +266,7 @@ jobs:
       - name: Resolve Release Tag
         id: tag
         run: |
-          TAG_NAME="${{ inputs.release_tag }}"
-          if [ -z "$TAG_NAME" ] && [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            TAG_NAME="${GITHUB_REF#refs/tags/}"
-          fi
-          if [ -z "$TAG_NAME" ]; then
-            git fetch https://github.com/reF1nd/sing-box.git --tags --force --quiet || true
-            base_tag="$(git tag -l 'v*-reF1nd' --sort=-v:refname | head -n 1 || true)"
-            if [ -z "$base_tag" ]; then
-              base_tag="v1.15.0-reF1nd"
-            fi
-            latest_rev="$(git ls-remote --tags origin "refs/tags/${base_tag}-lite.*" | awk -F'/' '{print $3}' | grep -v '\^{}' | sed "s/^${base_tag}-lite\.//" | grep -E '^[0-9]+$' | sort -n | tail -n 1 || true)"
-            if [ -n "$latest_rev" ]; then
-              next_rev=$((latest_rev + 1))
-            else
-              next_rev=1
-            fi
-            TAG_NAME="${base_tag}-lite.${next_rev}"
-          fi
-          echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
-          echo "Resolved Release Tag: $TAG_NAME"
+          echo "tag_name=${{ needs.resolve-version.outputs.tag_name }}" >> "$GITHUB_OUTPUT"
 
       - name: Create or Update GitHub Release
         env:

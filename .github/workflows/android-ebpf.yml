@@ -39,6 +39,17 @@ jobs:
         with:
           ndk-version: r29
 
+      - name: Resolve version
+        id: version
+        run: |
+          git fetch https://github.com/reF1nd/sing-box.git --tags --force --quiet || true
+          base_tag="$(git tag -l 'v*-reF1nd' --sort=-v:refname | head -n 1 || true)"
+          version="${base_tag#v}"
+          if [ -z "$version" ]; then
+            version="$(git describe --tags --always | sed 's/^v//')"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
       - name: Build
         env:
           CGO_ENABLED: "1"
@@ -69,7 +80,7 @@ jobs:
       - name: Upload
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: sing-box-android-${{ matrix.target.goarch }}-with-ebpf
+          name: sing-box-${{ steps.version.outputs.version }}-android-${{ matrix.target.goarch }}-with-ebpf
           path: sing-box
 
       - name: Send arm64 eBPF binary to Telegram
@@ -87,7 +98,7 @@ jobs:
             exit 0
           fi
 
-          output_name="sing-box-android-arm64-with-ebpf"
+          output_name="sing-box-${{ steps.version.outputs.version }}-android-arm64-with-ebpf"
           tar -czf "${output_name}.tar.gz" sing-box
 
           max_document_bytes="${TELEGRAM_MAX_DOCUMENT_BYTES:-52428800}"

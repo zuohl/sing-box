@@ -7,6 +7,7 @@ build_shared_aar.py
 
 import argparse
 import glob
+import json
 import os
 import pathlib
 import platform
@@ -36,9 +37,9 @@ DEFAULT_TAGS = [
     "tfogo_checklinkname0",
 ]
 
-# The workflows install gomobile/gobind at this version; the staged module
-# needs the matching bind package in its module graph.
-GOMOBILE_VERSION = "v0.1.13"
+# The workflows install kotlinc at this version; sing-ffi compiles the generated
+# Kotlin bindings with it.
+KOTLIN_VERSION = "2.4.10"
 
 
 def run_cmd(command, cwd=None, env=None, log_file=None):
@@ -256,24 +257,70 @@ def build_system_dns_helper(repo_dir, source_dir, work_dir, env):
     shutil.copyfile(dex / 'classes.dex', target)
 
 
-def package_aar(baseline_aar, target_aar, artifacts):
+def package_aar(baseline_aar, target_aar, launchers):
     """
-    将编译出的 libbox.so 和 libsing-box.so 替换/写入 AAR
+    sing-ffi 生成的 baseline AAR 已包含带 JNI + CLI 导出的 libbox.so，
+    这里只追加微型启动器 libsing-box.so。
     """
-    replacements = {}
-    for abi, (core, launcher) in artifacts.items():
-        replacements[f'jni/{abi}/libbox.so'] = core
-        replacements[f'jni/{abi}/libsing-box.so'] = launcher
-
+    expected = {f'jni/{abi}/libbox.so' for abi in launchers}
     with zipfile.ZipFile(baseline_aar, 'r') as original, zipfile.ZipFile(target_aar, 'w', zipfile.ZIP_DEFLATED) as out:
+        actual = {name for name in original.namelist() if name.startswith('jni/') and name.endswith('.so')}
+        if actual != expected:
+            raise RuntimeError(f'Unexpected sing-ffi native entries: {actual}')
         for entry in original.infolist():
-            if entry.filename not in replacements:
-                out.writestr(entry, original.read(entry))
-        for name, path in replacements.items():
-            entry = zipfile.ZipInfo(name)
+            if entry.filename in expected:
+                entry.external_attr = (stat.S_IFREG | 0o755) << 16
+            out.writestr(entry, original.read(entry))
+        for abi, path in launchers.items():
+            entry = zipfile.ZipInfo(f'jni/{abi}/libsing-box.so')
             entry.compress_type = zipfile.ZIP_DEFLATED
-            entry.external_attr = (stat.S_IFREG | 0o755) << 16  # 设置可执行权限
+            entry.external_attr = (stat.S_IFREG | 0o755) << 16
             out.writestr(entry, path.read_bytes())
+
+
+def prepare_ffi(source_dir, stage_dir, env):
+    """Stage a writable sing-ffi checkout; Windows needs its kotlinc invocation fixed."""
+    module = 'github.com/sagernet/sing-ffi'
+    info = json.loads(run_cmd(['go', 'mod', 'download', '-json', module], cwd=source_dir, env=env))
+    staged = stage_dir / 'sing-ffi'
+    shutil.copytree(info['Dir'], staged, copy_function=shutil.copyfile)
+    builder = staged / 'internal' / 'android' / 'build.go'
+    text = builder.read_text(encoding='utf-8')
+    if os.name == 'nt':
+        old = 'compile := exec.CommandContext(ctx, "kotlinc", append(args, "-J-XX:ActiveProcessorCount="+procs, source)...)'
+        new = (
+            'jar, err := jvm.CoroutinesJar()\n'
+            '\t\tif err != nil {\n'
+            '\t\t\treturn err\n'
+            '\t\t}\n'
+            '\t\tcompiler := filepath.Join(filepath.Dir(jar), "kotlin-compiler.jar")\n'
+            '\t\tflags := []string{"-XX:ActiveProcessorCount="+procs, "-cp", compiler, "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler"}\n'
+            '\t\tcompile := exec.CommandContext(ctx, "java", append(append(flags, args...), source)...)'
+        )
+        if old not in text:
+            raise RuntimeError('sing-ffi kotlinc invocation not found')
+        text = text.replace(old, new, 1)
+        builder.write_text(text, encoding='utf-8')
+    run_cmd(['go', 'mod', 'edit', f'-replace={module}={staged}'], cwd=source_dir, env=env)
+    return info['Version']
+
+
+def configure_ffi_manifest(source_dir, stage_dir, args):
+    manifest = source_dir / 'experimental' / 'libbox' / 'ffi.json'
+    config = json.loads(manifest.read_text(encoding='utf-8'))
+    config['exclude'].append('AndroidBoxCLI_v1')
+    config['build']['tags'] = list(args.tags)
+    android = [p for p in config['platforms'] if p.get('id') == 'android-main']
+    if not android:
+        raise RuntimeError('android-main platform missing from ffi.json')
+    android[0].update(
+        min_sdk=args.api,
+        targets=list(args.arch),
+        ndk_version='',
+        output=(stage_dir / 'baseline.aar').as_posix(),
+    )
+    manifest.write_text(json.dumps(config, indent=2), encoding='utf-8')
+    return manifest
 
 
 def build(args):
@@ -301,77 +348,43 @@ def build(args):
 
         # 环境变量与构建参数
         env = os.environ.copy()
+        for name in ('GOOS', 'GOARCH', 'GOARM', 'CC', 'CXX', 'CGO_ENABLED'):
+            env.pop(name, None)
         env['CGO_ENABLED'] = '1'
         env['CGO_LDFLAGS'] = '-Wl,-z,max-page-size=16384'
+        # Cronet's exact archive name is rejected by Go's cgo flag filter.
+        env['CGO_LDFLAGS_ALLOW'] = r'-l:libcronet\.a'
 
-        tags = ','.join(args.tags)
-        ldflags = f"-s -w -buildid= -X github.com/sagernet/sing-box/constant.Version={version} -X runtime.godebugDefault=multipathtcp=0,tlssha1=1 -checklinkname=0"
-
-        # 第一阶段：gomobile bind 生成 baseline AAR
-        baseline_aar = stage_dir / 'baseline.aar'
-        target_str = ','.join(f'android/{a}' for a in args.arch)
-        gomobile_log = work_dir / 'gomobile.log'
-
-        # Upstream no longer pins gomobile in go.mod; gomobile bind still needs
-        # its bind package in the module graph.
-        print(f"正在为 staging 添加 gomobile {GOMOBILE_VERSION} 依赖...")
-        run_cmd(['go', 'get', f'github.com/sagernet/gomobile@{GOMOBILE_VERSION}'], cwd=source_dir, env=env)
-
-        print("正在执行 gomobile bind 生成基础 AAR 与 gobind 源码...")
-        gomobile_out = run_cmd([
-            'gomobile', 'bind', '-v', '-work',
-            '-target', target_str,
-            '-androidapi', str(args.api),
-            '-javapkg=io.nekohasekai',
-            '-libname=box',
-            '-tags=' + tags,
-            '-trimpath',
-            '-buildvcs=false',
-            '-ldflags=' + ldflags,
-            '-o', str(baseline_aar),
-            './experimental/libbox',
-        ], cwd=source_dir, env=env, log_file=gomobile_log)
-
-        matches = re.findall(r'^WORK=(.+)$', gomobile_out, re.MULTILINE)
-        if not matches:
-            raise RuntimeError("gomobile 未返回工作目录 WORK=<dir>")
-        gobind_dir = pathlib.Path(matches[-1].strip()) / 'src' / 'gobind'
-
-        # 第二阶段：逐个架构编译 libbox.so（带 CLI 导出）和 libsing-box.so
-        artifacts = {}
-        jni_dir = stage_dir / 'jni'
         shared_assets_dir = repo_dir / 'scripts' / 'shared_aar'
+
+        # CLI 入口与 JNI 绑定打进同一个 libbox.so
+        shutil.copyfile(
+            shared_assets_dir / 'cli_export.go',
+            source_dir / 'experimental' / 'libbox' / 'cli_export_android.go',
+        )
+        prepare_ffi(source_dir, stage_dir, env)
+        manifest = configure_ffi_manifest(source_dir, stage_dir, args)
+
+        print("正在执行 sing-ffi build 生成基础 AAR...")
+        run_cmd([
+            'go', 'tool', 'sing-ffi', 'build', str(manifest),
+            '--platform', 'android-main',
+            '--set', f'VERSION={version}',
+        ], cwd=source_dir, env=env, log_file=work_dir / 'sing-ffi.log')
+
+        baseline_aar = stage_dir / 'baseline.aar'
+        if not baseline_aar.is_file():
+            raise RuntimeError(f'sing-ffi did not produce {baseline_aar}')
+
+        # 第二阶段：逐个架构编译微型启动器 libsing-box.so
+        launchers = {}
+        jni_dir = stage_dir / 'jni'
 
         for arch in args.arch:
             abi, triple = ARCHES[arch]
             out_abi_dir = jni_dir / abi
             out_abi_dir.mkdir(parents=True, exist_ok=True)
             target_flag = f'--target={triple}{args.api}'
-
-            print(f"正在编译 {abi} 的双模 libbox.so...")
-            arch_build_dir = source_dir / 'build' / arch / 'shared'
-            if arch_build_dir.exists():
-                shutil.rmtree(arch_build_dir)
-            shutil.copytree(gobind_dir, arch_build_dir)
-            shutil.copyfile(shared_assets_dir / 'cli_export.go', arch_build_dir / 'cli_export.go')
-
-            arch_env = env.copy()
-            arch_env['GOOS'] = 'android'
-            arch_env['GOARCH'] = arch
-            if arch == 'arm':
-                arch_env['GOARM'] = '7'
-            arch_env['CC'] = f'"{clang}" {target_flag}'
-            arch_env['CGO_LDFLAGS'] = '-Wl,-z,max-page-size=16384'
-
-            so_path = out_abi_dir / 'libbox.so'
-            run_cmd([
-                'go', 'build', '-mod=mod', '-buildmode=c-shared',
-                '-trimpath', '-buildvcs=false',
-                '-tags=' + tags,
-                '-ldflags=' + ldflags,
-                '-o', str(so_path),
-                '.',
-            ], cwd=arch_build_dir, env=arch_env)
 
             print(f"正在编译 {abi} 的微型启动器 libsing-box.so...")
             launcher_so = out_abi_dir / 'libsing-box.so'
@@ -389,17 +402,13 @@ def build(args):
                 '-ldl',
             ], cwd=source_dir, env=env)
 
-            artifacts[abi] = (so_path, launcher_so)
+            launchers[abi] = launcher_so
 
         # 第三阶段：组装最终 AAR
         out_aar = pathlib.Path(args.output).resolve()
         out_aar.parent.mkdir(parents=True, exist_ok=True)
         print(f"正在组装 AAR 产物: {out_aar}")
-        package_aar(baseline_aar, out_aar, artifacts)
-
-        baseline_sources = stage_dir / 'baseline-sources.jar'
-        if baseline_sources.is_file():
-            shutil.copyfile(baseline_sources, out_aar.with_name(out_aar.stem + '-sources.jar'))
+        package_aar(baseline_aar, out_aar, launchers)
 
         print(f"=== 构建成功: {out_aar} ({out_aar.stat().st_size / 1024 / 1024:.2f} MB) ===")
 
