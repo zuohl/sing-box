@@ -36,6 +36,10 @@ DEFAULT_TAGS = [
     "tfogo_checklinkname0",
 ]
 
+# The workflows install gomobile/gobind at this version; the staged module
+# needs the matching bind package in its module graph.
+GOMOBILE_VERSION = "v0.1.13"
+
 
 def run_cmd(command, cwd=None, env=None, log_file=None):
     cmd_str = ' '.join(str(c) for c in command)
@@ -307,6 +311,11 @@ def build(args):
         baseline_aar = stage_dir / 'baseline.aar'
         target_str = ','.join(f'android/{a}' for a in args.arch)
         gomobile_log = work_dir / 'gomobile.log'
+
+        # Upstream no longer pins gomobile in go.mod; gomobile bind still needs
+        # its bind package in the module graph.
+        print(f"正在为 staging 添加 gomobile {GOMOBILE_VERSION} 依赖...")
+        run_cmd(['go', 'get', f'github.com/sagernet/gomobile@{GOMOBILE_VERSION}'], cwd=source_dir, env=env)
 
         print("正在执行 gomobile bind 生成基础 AAR 与 gobind 源码...")
         gomobile_out = run_cmd([
