@@ -176,7 +176,7 @@ def prepare_staging_sources(repo_dir, stage_dir):
             raise RuntimeError('managed system DNS hook not found in source_resolv.go')
         resolv.write_text(text.replace(target, replacement, 1), encoding='utf-8')
 
-    # 5. Start the system DNS observer only for a running CLI service, after the
+    # 5. Claim or discard the supervisor's FD in the running CLI only, after the
     # run loop's signal handler exists so a helper failure shuts down gracefully.
     cmd_run = cmd_dir / 'cmd_run.go'
     if cmd_run.is_file() and (target_env / 'systemdns').is_dir():
@@ -195,9 +195,7 @@ def prepare_staging_sources(repo_dir, stage_dir):
         text = text.replace(
             signal_hook,
             '\tdefer signal.Stop(osSignals)\n'
-            '\tif androidsystemdns.RequiresSystemDNS(options) {\n'
-            '\t\tdefer androidsystemdns.StartService(".")()\n'
-            '\t}\n'
+            '\tdefer androidsystemdns.StartService(".", androidsystemdns.RequiresSystemDNS(options))()\n'
             '\tfor {\n',
             1,
         )
